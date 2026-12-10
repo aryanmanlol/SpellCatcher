@@ -8,78 +8,99 @@ from datetime import datetime
 HOST = "0.0.0.0"
 PORT = 2055
 
-# Create recordings folder
-os.makedirs("data/imu_recordings", exist_ok=True)
+# Save debug recordings separately.
+# This prevents changes to your original training dataset.
+SAVE_DIR = "data/tcp_debug"
+os.makedirs(SAVE_DIR, exist_ok=True)
 
-# Recording filename
 filename = datetime.now().strftime(
-    "data/imu_recordings/session_%Y%m%d_%H%M%S.csv"
+    f"{SAVE_DIR}/session_%Y%m%d_%H%M%S.csv"
 )
-
-# Create CSV file
-csv_file = open(filename, "w", newline="")
-writer = csv.writer(csv_file)
-
-# Save raw values initially.
-# We will assign sensor names after checking HyperIMU's header.
-writer.writerow(["timestamp", "raw_sensor_values"])
 
 server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-server.bind((HOST, PORT))
-server.listen(1)
 
-print("SpellCatcher IMU Collector")
-print(f"Listening on port {PORT}...")
-print("Start HyperIMU streaming now.")
+conn = None
 
 try:
+    server.bind((HOST, PORT))
+    server.listen(1)
+
+    print("SpellCatcher IMU Receiver")
+    print(f"Listening on port {PORT}...")
+    print("Start HyperIMU streaming now.")
+
     conn, addr = server.accept()
     print("PHONE CONNECTED:", addr)
 
-    buffer = ""
+    with open(filename, "w", newline="") as csv_file:
+        writer = csv.writer(csv_file)
 
-    while True:
-        data = conn.recv(4096)
+        # This is laptop receive time, NOT phone sensor time.
+        writer.writerow([
+            "laptop_received_at",
+            "channel_1",
+            "channel_2",
+            "channel_3",
+            "channel_4",
+            "channel_5",
+            "channel_6",
+            "channel_7",
+            "channel_8",
+            "channel_9"
+        ])
 
-        if not data:
-            print("Phone disconnected.")
-            break
+        buffer = ""
 
-        buffer += data.decode("utf-8", errors="replace")
+        while True:
+            data = conn.recv(4096)
 
-        # Process complete lines
-        while "\n" in buffer:
-            line, buffer = buffer.split("\n", 1)
-            line = line.strip()
+            if not data:
+                print("Phone disconnected.")
+                break
 
-            if not line:
-                continue
+            buffer += data.decode("utf-8", errors="replace")
 
-            values = line.split(",")
+            while "\n" in buffer:
+                line, buffer = buffer.split("\n", 1)
+                line = line.strip()
 
-            # Save incoming sensor values
-            writer.writerow([
-                datetime.now().isoformat(),
-                line
-            ])
-            csv_file.flush()
+                if not line:
+                    continue
 
-            print("Sensor values:", values)
+                values = [value.strip() for value in line.split(",")]
+
+                # We currently expect exactly 9 sensor values.
+                if len(values) != 9:
+                    print(
+                        f"Skipping invalid line: "
+                        f"Expected 9 values, received {len(values)}"
+                    )
+                    continue
+
+                try:
+                    sensor_values = [float(value) for value in values]
+                except ValueError:
+                    print("Skipping non-numeric sensor data:", line)
+                    continue
+
+                received_time = datetime.now().isoformat()
+
+                writer.writerow([received_time] + sensor_values)
+                csv_file.flush()
+
+                print("Sensor values:", sensor_values)
 
 except KeyboardInterrupt:
     print("\nRecording stopped.")
 
-except Exception as e:
-    print("Error:", e)
+except Exception as error:
+    print("Error:", error)
 
 finally:
-    try:
+    if conn is not None:
         conn.close()
-    except:
-        pass
 
-    csv_file.close()
     server.close()
 
     print("Recording saved:", filename)
