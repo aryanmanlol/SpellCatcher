@@ -1,23 +1,46 @@
 
-import cv2
-import mediapipe as mp
+import socket
+import time
 import numpy as np
 import joblib
-import time
 
 from pathlib import Path
-from preprocessing import resample_gesture, normalize_gesture
+from collections import deque
 
 
 # ==========================================
-# 1. PROJECT PATHS
+# 1. SETTINGS
 # ==========================================
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-MODEL_PATH = BASE_DIR / "models" / "spell_model.pkl"
+MODEL_PATH = BASE_DIR / "models" / "imu_spell_model.pkl"
 
-LANDMARKER_PATH = BASE_DIR / "hand_landmarker.task"
+HOST = "0.0.0.0"
+PORT = 2055
+
+SENSOR_COUNT = 9
+SAMPLE_RATE = 50
+
+# 3 seconds of sensor data at 50 Hz
+WINDOW_SIZE = SAMPLE_RATE * 3
+
+# Model training uses 64 points
+NUM_POINTS = 64
+
+# Channels used for initial movement detection
+MOTION_CHANNELS = 6
+
+# Calibration
+CALIBRATION_SAMPLES = 50
+PRE_ROLL_SAMPLES = 10
+MOTION_CONFIRMATION = 3
+
+MIN_MOTION_THRESHOLD = 0.15
+
+# Spell activation
+CONFIDENCE_THRESHOLD = 0.40
+COOLDOWN_SECONDS = 2.5
 
 
 # ==========================================
@@ -25,380 +48,455 @@ LANDMARKER_PATH = BASE_DIR / "hand_landmarker.task"
 # ==========================================
 
 if not MODEL_PATH.is_file():
-    raise FileNotFoundError("Trained spell model not found!")
-
-if not LANDMARKER_PATH.is_file():
-    raise FileNotFoundError("Hand Landmarker model not found!")
+    raise FileNotFoundError(
+        f"Model not found: {MODEL_PATH}"
+    )
 
 bundle = joblib.load(MODEL_PATH)
 
 model = bundle["model"]
+label_names = bundle["labels"]
 
-label_names = bundle["label_names"]
-
-print("SpellCatcher model loaded!")
+print("\nSPELLCATCHER MODEL LOADED")
 print("Available spells:", label_names)
 
 
 # ==========================================
-# 3. INITIALIZE MEDIAPIPE
+# 3. PARSE SENSOR DATA
 # ==========================================
 
-BaseOptions = mp.tasks.BaseOptions
+def parse_sensor_line(line):
 
-HandLandmarker = mp.tasks.vision.HandLandmarker
+    try:
+        values = [
+            float(value.strip())
+            for value in line.strip().split(",")
+        ]
 
-HandLandmarkerOptions = (
-    mp.tasks.vision.HandLandmarkerOptions
+        if len(values) != SENSOR_COUNT:
+            return None
+
+        if not np.all(np.isfinite(values)):
+            return None
+
+        return values
+
+    except (ValueError, TypeError):
+        return None
+
+
+# ==========================================
+# 4. PREPARE GESTURE DATA
+# ==========================================
+
+def prepare_gesture(samples):
+
+    data = np.asarray(
+        samples,
+        dtype=np.float32
+    )
+
+    if data.shape != (WINDOW_SIZE, SENSOR_COUNT):
+        print("Incorrect gesture data shape:", data.shape)
+        return None
+
+    old_positions = np.linspace(
+        0, 1, len(data)
+    )
+
+    new_positions = np.linspace(
+        0, 1, NUM_POINTS
+    )
+
+    resampled = np.column_stack([
+        np.interp(
+            new_positions,
+            old_positions,
+            data[:, channel]
+        )
+        for channel in range(SENSOR_COUNT)
+    ])
+
+    features = resampled.flatten().reshape(1, -1)
+
+    return features
+
+
+# ==========================================
+# 5. PREDICT SPELL
+# ==========================================
+
+def predict_spell(samples):
+
+    features = prepare_gesture(samples)
+
+    if features is None:
+        return None, 0.0
+
+    prediction_index = int(
+        model.predict(features)[0]
+    )
+
+    probabilities = model.predict_proba(features)[0]
+
+    if prediction_index < 0 or prediction_index >= len(label_names):
+        print("Invalid prediction index:", prediction_index)
+        return None, 0.0
+
+    spell = label_names[prediction_index]
+
+    confidence = float(
+        np.max(probabilities)
+    )
+
+    print("\n\n========== SPELL PROBABILITIES ==========")
+
+    for name, probability in zip(
+        label_names,
+        probabilities
+    ):
+        print(
+            f"{name:22s}: {probability * 100:.2f}%"
+        )
+
+    print("=========================================")
+
+    return spell, confidence
+
+
+# ==========================================
+# 6. CALCULATE MOVEMENT
+# ==========================================
+
+def calculate_motion_score(previous, current):
+
+    previous = np.asarray(
+        previous[:MOTION_CHANNELS],
+        dtype=np.float32
+    )
+
+    current = np.asarray(
+        current[:MOTION_CHANNELS],
+        dtype=np.float32
+    )
+
+    differences = np.abs(current - previous)
+
+    return float(np.mean(differences))
+
+
+# ==========================================
+# 7. CALIBRATE SENSOR
+# ==========================================
+
+def calibrate_sensor(first_samples):
+
+    scores = []
+
+    for i in range(1, len(first_samples)):
+
+        score = calculate_motion_score(
+            first_samples[i - 1],
+            first_samples[i]
+        )
+
+        scores.append(score)
+
+    # IMPORTANT: Convert list to NumPy array
+    scores = np.asarray(
+        scores,
+        dtype=np.float32
+    )
+
+    median = float(np.median(scores))
+
+    mad = float(
+        np.median(np.abs(scores - median))
+    )
+
+    threshold = max(
+        MIN_MOTION_THRESHOLD,
+        median + (5 * mad)
+    )
+
+    print("\nIDLE CALIBRATION COMPLETE")
+    print(f"Motion threshold: {threshold:.4f}")
+    print("Ready to detect gestures!")
+
+    return threshold
+
+
+# ==========================================
+# 8. ACTIVATE SPELL
+# ==========================================
+
+last_activation_time = 0
+
+
+def activate_spell(spell, confidence):
+
+    global last_activation_time
+
+    if spell == "No_Spell":
+        print("\nNo spell detected.")
+        return
+
+    if confidence < CONFIDENCE_THRESHOLD:
+        print("\nConfidence too low. Spell not activated.")
+        return
+
+    current_time = time.monotonic()
+
+    if current_time - last_activation_time < COOLDOWN_SECONDS:
+        print("\nPlease wait for cooldown.")
+        return
+
+    print("\n" + "=" * 45)
+    print("             SPELL DETECTED!")
+    print("=" * 45)
+
+    print("SPELL:", spell.upper())
+
+    print(
+        f"CONFIDENCE: {confidence * 100:.1f}%"
+    )
+
+    print("=" * 45)
+
+    last_activation_time = current_time
+
+
+# ==========================================
+# 9. START TCP SERVER
+# ==========================================
+
+server = socket.socket(
+    socket.AF_INET,
+    socket.SOCK_STREAM
 )
 
-RunningMode = mp.tasks.vision.RunningMode
-
-options = HandLandmarkerOptions(
-
-    base_options=BaseOptions(
-        model_asset_path=str(LANDMARKER_PATH)
-    ),
-
-    running_mode=RunningMode.VIDEO,
-
-    num_hands=1,
-
-    min_hand_detection_confidence=0.7,
-
-    min_hand_presence_confidence=0.7,
-
-    min_tracking_confidence=0.7
+server.setsockopt(
+    socket.SOL_SOCKET,
+    socket.SO_REUSEADDR,
+    1
 )
 
+server.bind((HOST, PORT))
+server.listen(1)
+
+print("\nSPELLCATCHER LIVE RECOGNITION")
+print("=" * 45)
+
+print("Port:", PORT)
+print("Sampling rate:", SAMPLE_RATE, "Hz")
+print("Gesture duration:", WINDOW_SIZE / SAMPLE_RATE, "seconds")
+
+print("\nWaiting for Android phone...")
+print("Start HyperIMU TCP streaming.")
+print("Press CTRL+C to stop.")
+
+print("=" * 45)
+
 
 # ==========================================
-# 4. RECORDING VARIABLES
+# 10. RECEIVE SENSOR DATA
 # ==========================================
+
+conn = None
+
+buffer = ""
+
+total_valid_samples = 0
+total_invalid_lines = 0
+
+calibration_data = []
+
+motion_threshold = None
+
+previous_sample = None
+
+pre_roll = deque(
+    maxlen=PRE_ROLL_SAMPLES
+)
+
+motion_count = 0
 
 recording = False
 
-points = []
+gesture_samples = []
 
-trail = []
-
-prediction_text = "Waiting for gesture..."
-
-confidence_text = ""
-
-previous_timestamp = 0
-
-
-# ==========================================
-# 5. PREDICT SPELL FUNCTION
-# ==========================================
-
-def predict_spell(gesture_points):
-
-    if len(gesture_points) < 10:
-
-        return "Gesture too short", 0.0
-
-    try:
-
-        # Convert coordinates to NumPy
-        gesture = np.array(
-            gesture_points,
-            dtype=np.float32
-        )
-
-        # Resample to 64 points
-        gesture = resample_gesture(
-            gesture,
-            num_points=64
-        )
-
-        # Normalize coordinates
-        gesture = normalize_gesture(gesture)
-
-        # Extract 128 features
-        features = gesture.flatten().reshape(1, -1)
-
-        # Predict spell
-        prediction = model.predict(features)[0]
-
-        # Get prediction confidence
-        probabilities = model.predict_proba(features)[0]
-
-        confidence = float(
-            np.max(probabilities)
-        )
-
-        # Convert predicted label to spell name
-        spell_name = label_names[int(prediction)]
-
-        return spell_name, confidence
-
-    except (ValueError, IndexError) as error:
-
-        print("Prediction error:", error)
-
-        return "Invalid gesture", 0.0
-
-
-# ==========================================
-# 6. START WEBCAM
-# ==========================================
-
-cap = cv2.VideoCapture(0)
-
-if not cap.isOpened():
-
-    raise SystemExit("Cannot access webcam!")
-
-
-print("\nSPELLCATCHER LIVE RECOGNITION")
-print("--------------------------------")
-print("R = Start recording gesture")
-print("S = Stop and predict spell")
-print("C = Clear gesture")
-print("Q = Quit")
-print("--------------------------------")
-
-
-# ==========================================
-# 7. MAIN PROGRAM
-# ==========================================
 
 try:
 
-    with HandLandmarker.create_from_options(options) as landmarker:
+    conn, address = server.accept()
 
-        while True:
+    print("\nPHONE CONNECTED:", address)
+    print("Receiving sensor data...")
 
-            success, frame = cap.read()
+    while True:
 
-            if not success:
-                print("Camera frame error!")
-                break
+        received = conn.recv(4096)
 
-            frame = cv2.flip(frame, 1)
+        if not received:
+            print("\nPhone disconnected.")
+            break
 
-            height, width, _ = frame.shape
+        buffer += received.decode(
+            "utf-8",
+            errors="replace"
+        )
 
-            # Convert image to RGB
-            rgb_frame = cv2.cvtColor(
-                frame,
-                cv2.COLOR_BGR2RGB
-            )
+        while "\n" in buffer:
 
-            mp_image = mp.Image(
-                image_format=mp.ImageFormat.SRGB,
-                data=rgb_frame
-            )
+            line, buffer = buffer.split("\n", 1)
 
-            # Generate increasing timestamp
-            timestamp = max(
-                time.monotonic_ns() // 1_000_000,
-                previous_timestamp + 1
-            )
+            line = line.strip()
 
-            previous_timestamp = timestamp
+            if not line:
+                continue
 
-            # Detect hand
-            results = landmarker.detect_for_video(
-                mp_image,
-                timestamp
-            )
+            values = parse_sensor_line(line)
 
-            # ==================================
-            # 8. TRACK INDEX FINGER
-            # ==================================
+            if values is None:
+                total_invalid_lines += 1
+                continue
 
-            if results.hand_landmarks:
+            total_valid_samples += 1
 
-                hand = results.hand_landmarks[0]
+            # ----------------------------------
+            # CALIBRATION
+            # ----------------------------------
 
-                tip = hand[8]
+            if motion_threshold is None:
 
-                x = int(tip.x * width)
+                calibration_data.append(values)
 
-                y = int(tip.y * height)
-
-                # Draw fingertip
-                cv2.circle(
-                    frame,
-                    (x, y),
-                    10,
-                    (0, 255, 255),
-                    -1
+                print(
+                    f"\rCalibrating: "
+                    f"{len(calibration_data)}/{CALIBRATION_SAMPLES}",
+                    end="",
+                    flush=True
                 )
 
-                # Record only when active
-                if recording:
+                if len(calibration_data) >= CALIBRATION_SAMPLES:
 
-                    points.append([
-                        tip.x,
-                        tip.y
-                    ])
+                    motion_threshold = calibrate_sensor(
+                        calibration_data
+                    )
 
-                    trail.append((x, y))
+                    previous_sample = calibration_data[-1]
 
-            # ==================================
-            # 9. DRAW MOVEMENT TRAIL
-            # ==================================
+                    pre_roll.clear()
 
-            for i in range(1, len(trail)):
+                continue
 
-                cv2.line(
-                    frame,
-                    trail[i - 1],
-                    trail[i],
-                    (0, 255, 0),
-                    3
-                )
+            # ----------------------------------
+            # CALCULATE MOVEMENT
+            # ----------------------------------
 
-            # ==================================
-            # 10. DISPLAY STATUS
-            # ==================================
-
-            if recording:
-
-                status = "RECORDING GESTURE"
-
-                color = (0, 0, 255)
-
-            else:
-
-                status = "READY - PRESS R"
-
-                color = (0, 255, 0)
-
-            cv2.putText(
-                frame,
-                status,
-                (20, 35),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.8,
-                color,
-                2
+            motion_score = calculate_motion_score(
+                previous_sample,
+                values
             )
 
-            cv2.putText(
-                frame,
-                prediction_text,
-                (20, 80),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.8,
-                (255, 255, 255),
-                2
-            )
+            previous_sample = values
 
-            if confidence_text:
+            # ----------------------------------
+            # WAIT FOR GESTURE
+            # ----------------------------------
 
-                cv2.putText(
-                    frame,
-                    confidence_text,
-                    (20, 115),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.6,
-                    (255, 255, 255),
-                    2
-                )
+            if not recording:
 
-            cv2.putText(
-                frame,
-                f"Points: {len(points)}",
-                (20, height - 50),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                (255, 255, 255),
-                2
-            )
+                pre_roll.append(values)
 
-            cv2.putText(
-                frame,
-                "R: Record | S: Predict | C: Clear | Q: Quit",
-                (20, height - 20),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.5,
-                (255, 255, 255),
-                1
-            )
+                if motion_score > motion_threshold:
+                    motion_count += 1
+                else:
+                    motion_count = 0
 
-            cv2.imshow(
-                "SpellCatcher - Live Recognition",
-                frame
-            )
-
-            # ==================================
-            # 11. KEYBOARD CONTROLS
-            # ==================================
-
-            key = cv2.waitKey(1) & 0xFF
-
-            # Start recording
-            if key == ord('r'):
-
-                if not recording:
+                if motion_count >= MOTION_CONFIRMATION:
 
                     recording = True
 
-                    points = []
+                    gesture_samples = list(pre_roll)
 
-                    trail = []
-
-                    prediction_text = "Drawing..."
-
-                    confidence_text = ""
-
-                    print("\nRecording started!")
-
-            # Stop and predict
-            elif key == ord('s'):
-
-                if recording:
-
-                    recording = False
-
-                    print("Processing gesture...")
-
-                    spell, confidence = predict_spell(points)
-
-                    prediction_text = spell.upper()
-
-                    confidence_text = (
-                        f"Model confidence: {confidence * 100:.1f}%"
-                    )
-
-                    print("\nPREDICTED SPELL:", spell)
+                    motion_count = 0
 
                     print(
-                        "Model confidence:",
-                        f"{confidence * 100:.1f}%"
+                        "\n\nGESTURE STARTED!"
                     )
 
-            # Clear recording
-            elif key == ord('c'):
+                    print(
+                        "Recording gesture..."
+                    )
 
+                continue
+
+            # ----------------------------------
+            # CAPTURE GESTURE
+            # ----------------------------------
+
+            gesture_samples.append(values)
+
+            print(
+                f"\rRecording: "
+                f"{len(gesture_samples)}/{WINDOW_SIZE}",
+                end="",
+                flush=True
+            )
+
+            if len(gesture_samples) >= WINDOW_SIZE:
+
+                print("\n\nGesture captured!")
+
+                spell, confidence = predict_spell(
+                    gesture_samples[:WINDOW_SIZE]
+                )
+
+                if spell is not None:
+
+                    print(
+                        f"\nPrediction: {spell}"
+                    )
+
+                    print(
+                        f"Confidence: {confidence * 100:.1f}%"
+                    )
+
+                    activate_spell(
+                        spell,
+                        confidence
+                    )
+
+                # Reset for the next gesture.
                 recording = False
 
-                points = []
+                gesture_samples = []
 
-                trail = []
+                pre_roll.clear()
 
-                prediction_text = "Waiting for gesture..."
+                motion_count = 0
 
-                confidence_text = ""
+                print("\nWaiting for next gesture...")
 
-                print("Gesture cleared!")
 
-            # Quit
-            elif key == ord('q'):
+except KeyboardInterrupt:
 
-                print("SpellCatcher stopped!")
+    print("\n\nSpellCatcher stopped by user.")
 
-                break
+except Exception as error:
+
+    print("\nERROR:", error)
 
 finally:
 
-    cap.release()
+    if conn is not None:
+        conn.close()
 
-    cv2.destroyAllWindows()
+    server.close()
 
-    print("done!")
+    print("\nTotal valid samples:", total_valid_samples)
+
+    print("Invalid lines:", total_invalid_lines)
+
+    print("Server closed.")
