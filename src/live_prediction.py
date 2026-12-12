@@ -1,5 +1,6 @@
 
 import socket
+import time
 import numpy as np
 import joblib
 
@@ -12,6 +13,7 @@ from collections import deque
 # ==========================================
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+
 MODEL_PATH = BASE_DIR / "models" / "imu_spell_model.pkl"
 
 HOST = "0.0.0.0"
@@ -19,14 +21,13 @@ PORT = 2055
 
 SENSOR_COUNT = 9
 
-# Number of raw readings captured per gesture.
-# At 18-26 readings/sec, this is approximately
-# 2.5-3.6 seconds.
+# Capture 64 readings for every gesture
 GESTURE_SAMPLES = 64
 
-# Model training uses 64 points.
+# Training uses 64 points
 NUM_POINTS = 64
 
+# Channels used for movement detection
 MOTION_CHANNELS = 6
 
 # Calibration
@@ -38,15 +39,17 @@ MIN_MOTION_THRESHOLD = 0.15
 
 # Spell activation
 CONFIDENCE_THRESHOLD = 0.40
-COOLDOWN_SAMPLES = 50
+COOLDOWN_SECONDS = 2.5
 
 
 # ==========================================
-# 2. LOAD TRAINED MODEL
+# 2. LOAD MODEL
 # ==========================================
 
 if not MODEL_PATH.is_file():
-    raise FileNotFoundError(f"Model not found: {MODEL_PATH}")
+    raise FileNotFoundError(
+        f"Model not found: {MODEL_PATH}"
+    )
 
 bundle = joblib.load(MODEL_PATH)
 
@@ -75,10 +78,6 @@ def parse_sensor_line(line):
         if not np.all(np.isfinite(values)):
             return None
 
-        # Ignore initial all-zero sensor readings.
-        if np.allclose(values, 0):
-            return None
-
         return values
 
     except (ValueError, TypeError):
@@ -86,23 +85,31 @@ def parse_sensor_line(line):
 
 
 # ==========================================
-# 4. PREPARE GESTURE DATA
+# 4. PREPARE GESTURE
 # ==========================================
 
 def prepare_gesture(samples):
 
-    data = np.asarray(samples, dtype=np.float32)
+    data = np.asarray(
+        samples,
+        dtype=np.float32
+    )
 
     if data.ndim != 2 or data.shape[1] != SENSOR_COUNT:
-        print("Incorrect gesture data shape:", data.shape)
+        print("Incorrect gesture shape:", data.shape)
         return None
 
     if len(data) < 2:
         print("Not enough gesture samples.")
         return None
 
-    old_positions = np.linspace(0, 1, len(data))
-    new_positions = np.linspace(0, 1, NUM_POINTS)
+    old_positions = np.linspace(
+        0, 1, len(data)
+    )
+
+    new_positions = np.linspace(
+        0, 1, NUM_POINTS
+    )
 
     resampled = np.column_stack([
         np.interp(
@@ -127,21 +134,52 @@ def predict_spell(samples):
     if features is None:
         return None, 0.0
 
-    prediction_index = int(model.predict(features)[0])
+    predicted_value = model.predict(features)[0]
 
     probabilities = model.predict_proba(features)[0]
 
-    if prediction_index < 0 or prediction_index >= len(label_names):
-        print("Invalid prediction index:", prediction_index)
-        return None, 0.0
+    # Handle either numeric or text class labels
+    if isinstance(predicted_value, (int, np.integer)):
+        prediction_index = int(predicted_value)
 
-    spell = label_names[prediction_index]
+        if not 0 <= prediction_index < len(label_names):
+            print("Invalid prediction index:", prediction_index)
+            return None, 0.0
+
+        spell = label_names[prediction_index]
+
+    else:
+        spell = str(predicted_value)
+
     confidence = float(np.max(probabilities))
 
     print("\n========== SPELL PROBABILITIES ==========")
 
-    for name, probability in zip(label_names, probabilities):
-        print(f"{name:22s}: {probability * 100:.2f}%")
+    # Use the model's actual class order
+    model_classes = getattr(
+        model,
+        "classes_",
+        label_names
+    )
+
+    for class_name, probability in zip(
+        model_classes,
+        probabilities
+    ):
+
+        if isinstance(class_name, (int, np.integer)):
+            index = int(class_name)
+
+            if 0 <= index < len(label_names):
+                display_name = label_names[index]
+            else:
+                display_name = str(class_name)
+        else:
+            display_name = str(class_name)
+
+        print(
+            f"{display_name:22s}: {probability * 100:.2f}%"
+        )
 
     print("=========================================")
 
@@ -164,7 +202,9 @@ def calculate_motion_score(previous, current):
         dtype=np.float32
     )
 
-    return float(np.mean(np.abs(current - previous)))
+    differences = np.abs(current - previous)
+
+    return float(np.mean(differences))
 
 
 # ==========================================
@@ -184,13 +224,21 @@ def calibrate_sensor(first_samples):
 
         scores.append(score)
 
-    scores = np.asarray(scores, dtype=np.float32)
+    scores = np.asarray(
+        scores,
+        dtype=np.float32
+    )
 
     if len(scores) == 0:
-        raise ValueError("Not enough samples for calibration.")
+        raise ValueError(
+            "Not enough samples for calibration."
+        )
 
     median = float(np.median(scores))
-    mad = float(np.median(np.abs(scores - median)))
+
+    mad = float(
+        np.median(np.abs(scores - median))
+    )
 
     threshold = max(
         MIN_MOTION_THRESHOLD,
@@ -208,14 +256,12 @@ def calibrate_sensor(first_samples):
 # 8. ACTIVATE SPELL
 # ==========================================
 
-last_activation_sample = -COOLDOWN_SAMPLES
-
-total_valid_samples = 0
+last_activation_time = 0
 
 
 def activate_spell(spell, confidence):
 
-    global last_activation_sample
+    global last_activation_time
 
     if spell == "No_Spell":
         print("\nNo spell detected.")
@@ -225,7 +271,9 @@ def activate_spell(spell, confidence):
         print("\nConfidence too low. Spell not activated.")
         return
 
-    if total_valid_samples - last_activation_sample < COOLDOWN_SAMPLES:
+    current_time = time.monotonic()
+
+    if current_time - last_activation_time < COOLDOWN_SECONDS:
         print("\nPlease wait for cooldown.")
         return
 
@@ -238,15 +286,23 @@ def activate_spell(spell, confidence):
 
     print("=" * 45)
 
-    last_activation_sample = total_valid_samples
+    last_activation_time = current_time
 
 
 # ==========================================
 # 9. START TCP SERVER
 # ==========================================
 
-server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+server = socket.socket(
+    socket.AF_INET,
+    socket.SOCK_STREAM
+)
+
+server.setsockopt(
+    socket.SOL_SOCKET,
+    socket.SO_REUSEADDR,
+    1
+)
 
 server.bind((HOST, PORT))
 server.listen(1)
@@ -271,18 +327,21 @@ print("=" * 45)
 conn = None
 buffer = ""
 
+total_valid_samples = 0
 total_invalid_lines = 0
 
 calibration_data = []
-motion_threshold = None
 
+motion_threshold = None
 previous_sample = None
 
-pre_roll = deque(maxlen=PRE_ROLL_SAMPLES)
+pre_roll = deque(
+    maxlen=PRE_ROLL_SAMPLES
+)
 
 motion_count = 0
-recording = False
 
+recording = False
 gesture_samples = []
 
 
@@ -301,11 +360,15 @@ try:
             print("\nPhone disconnected.")
             break
 
-        buffer += received.decode("utf-8", errors="replace")
+        buffer += received.decode(
+            "utf-8",
+            errors="replace"
+        )
 
         while "\n" in buffer:
 
             line, buffer = buffer.split("\n", 1)
+
             line = line.strip()
 
             if not line:
@@ -373,7 +436,7 @@ try:
 
                     recording = True
 
-                    # Include recent readings.
+                    # Include recent readings
                     gesture_samples = list(pre_roll)
 
                     motion_count = 0
@@ -389,17 +452,16 @@ try:
 
             gesture_samples.append(values)
 
-            current_count = len(gesture_samples)
-
             print(
                 f"\rRecording: "
-                f"{min(current_count, GESTURE_SAMPLES)}"
-                f"/{GESTURE_SAMPLES} samples",
+                f"{len(gesture_samples)}/{GESTURE_SAMPLES}",
                 end="",
                 flush=True
             )
 
-            if current_count >= GESTURE_SAMPLES:
+            if len(gesture_samples) >= GESTURE_SAMPLES:
+
+                gesture_samples = gesture_samples[:GESTURE_SAMPLES]
 
                 print("\n\nGesture captured!")
 
@@ -415,18 +477,23 @@ try:
                 if spell is not None:
 
                     print(f"\nPrediction: {spell}")
-                    print(f"Confidence: {confidence * 100:.1f}%")
 
-                    activate_spell(spell, confidence)
+                    print(
+                        f"Confidence: {confidence * 100:.1f}%"
+                    )
 
-                # ----------------------------------
-                # RESET FOR NEXT GESTURE
-                # ----------------------------------
+                    activate_spell(
+                        spell,
+                        confidence
+                    )
 
+                # Reset for next gesture
                 recording = False
+
                 gesture_samples = []
 
                 pre_roll.clear()
+
                 motion_count = 0
 
                 print("\nWaiting for next gesture...")
